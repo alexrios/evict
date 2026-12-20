@@ -1,0 +1,5 @@
+/evict
+*.exe
+*.test
+*.out
+.DS_Store

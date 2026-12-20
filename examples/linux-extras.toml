@@ -1,0 +1,19 @@
+# Example Linux-only targets and checks
+mode = "merge"
+
+[[target]]
+name = "whisper"
+category = "ml"
+os = "linux"
+path = "~/.cache/whisper"
+max_age = "60d"
+max_size = "2GiB"
+
+[[check]]
+name = "flatpak-unused"
+type = "command"
+os = "linux"
+cmd = ["flatpak", "uninstall", "--unused", "--assumeno"]
+expect_exit = 0
+message = "check unused flatpak runtimes"
+suggestion = "run: flatpak uninstall --unused"

@@ -1,0 +1,72 @@
+# GoReleaser config for evict.
+# Pure Go (CGO_ENABLED=0) cross-compiles darwin and linux binaries for amd64 and arm64.
+version: 2
+
+project_name: evict
+
+release:
+  github:
+    owner: alexrios
+    name: evict
+
+before:
+  hooks:
+    - go mod download
+
+builds:
+  - id: evict
+    binary: evict
+    main: .
+    env:
+      - CGO_ENABLED=0
+    goos: [darwin, linux]
+    goarch: [amd64, arm64]
+    flags: [-trimpath]
+    ldflags:
+      - -s -w -X main.version={{ .Version }}
+
+archives:
+  - id: default
+    ids: [evict]
+    # Matches the alexrios/homebrew-tap and install.sh convention: evict_<version>_<os>_<arch>.tar.gz
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    formats: [tar.gz]
+    files:
+      - LICENSE
+      - README.md
+
+checksum:
+  name_template: checksums.txt
+
+snapshot:
+  version_template: "{{ incpatch .Version }}-snapshot"
+
+changelog:
+  use: github
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^chore:"
+      - "^ci:"
+
+homebrew_casks:
+  - name: evict
+    repository:
+      owner: alexrios
+      name: homebrew-tap
+      branch: main
+      token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
+    directory: Casks
+    homepage: "https://github.com/alexrios/evict"
+    description: "Cross-platform developer cache trimmer and retention policy checker"
+    commit_author:
+      name: Alex Rios
+      email: alex.rios1337@gmail.com
+    hooks:
+      post:
+        install: |
+          if OS.mac?
+            system_command "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "#{staged_path}/evict"]
+          end

@@ -1,0 +1,17 @@
+# Copy into ~/.config/evict/config.toml (Linux) or
+# ~/Library/Application Support/evict/config.toml (macOS)
+mode = "merge"
+
+[[target]]
+name = "sccache"
+category = "build"
+path = "~/.cache/sccache"
+max_age = "30d"
+max_size = "10GiB"
+note = "also controlled by SCCACHE_CACHE_SIZE"
+
+[[check]]
+name = "sccache-limit"
+type = "env"
+var = "SCCACHE_CACHE_SIZE"
+suggestion = 'export SCCACHE_CACHE_SIZE="10G" in your shell profile'

@@ -1,0 +1,10 @@
+# Example macOS-only targets
+mode = "merge"
+
+[[target]]
+name = "brew"
+category = "pkg"
+os = "darwin"
+path = "~/Library/Caches/Homebrew"
+max_size = "2GiB"
+prune_cmd = ["brew", "cleanup", "--prune=30"]

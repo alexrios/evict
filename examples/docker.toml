@@ -1,0 +1,18 @@
+# Copy into ~/.config/evict/config.toml (Linux) or
+# ~/Library/Application Support/evict/config.toml (macOS)
+mode = "merge"
+
+# Built-in check for /etc/docker/daemon.json BuildKit GC policy
+[[check]]
+name = "docker"
+type = "docker"
+enabled = true
+
+# Optional: verify that the Docker daemon is reachable
+[[check]]
+name = "docker-daemon"
+type = "command"
+cmd = ["docker", "info"]
+expect_exit = 0
+message = "docker daemon reachable"
+suggestion = "start Docker or inspect daemon status"
