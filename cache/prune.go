@@ -43,17 +43,31 @@ func Prune(in PruneInput) (PruneOutput, error) {
 		now = time.Now()
 	}
 
-	files := slices.Clone(scan.Files)
-	// Oldest last-access first for deterministic LRU eviction.
-	slices.SortFunc(files, func(a, b FileEntry) int {
-		if c := a.LastAccess.Compare(b.LastAccess); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.Path, b.Path)
-	})
+	files := scan.Files
+	// Only sort when LRU size-cap eviction is active; age-only eviction is order-independent.
+	if in.MaxBytes > 0 {
+		slices.SortFunc(files, func(a, b FileEntry) int {
+			if c := a.LastAccess.Compare(b.LastAccess); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.Path, b.Path)
+		})
+	}
 
-	cutoff := time.Time{}
-	if in.MaxAge > 0 {
+	// Track per-inode link counts only when at least one entry may be hardlinked.
+	var linkCounts map[fileID]int
+	for _, f := range files {
+		if f.hasID {
+			if linkCounts == nil {
+				linkCounts = make(map[fileID]int)
+			}
+			linkCounts[f.id]++
+		}
+	}
+
+	hasCutoff := in.MaxAge > 0
+	var cutoff time.Time
+	if hasCutoff {
 		cutoff = now.Add(-in.MaxAge)
 	}
 
@@ -62,7 +76,7 @@ func Prune(in PruneInput) (PruneOutput, error) {
 	var removed int
 
 	for _, f := range files {
-		tooOld := !cutoff.IsZero() && f.LastAccess.Before(cutoff)
+		tooOld := hasCutoff && f.LastAccess.Before(cutoff)
 		overCap := in.MaxBytes > 0 && remaining > in.MaxBytes
 		if !tooOld && !overCap {
 			continue
@@ -73,7 +87,14 @@ func Prune(in PruneInput) (PruneOutput, error) {
 				continue
 			}
 		}
-		remaining -= f.Size
+		if f.hasID {
+			linkCounts[f.id]--
+			if linkCounts[f.id] == 0 {
+				remaining -= f.Size
+			}
+		} else {
+			remaining -= f.Size
+		}
 		removed++
 	}
 

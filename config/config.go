@@ -4,6 +4,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -182,8 +183,12 @@ func Parse(data []byte, sourcePath string) (Resolved, error) {
 // ParseInto decodes TOML bytes and merges (or replaces) the provided base state.
 func ParseInto(base Resolved, data []byte, sourcePath string) (Resolved, error) {
 	var cfg File
-	if err := toml.Unmarshal(data, &cfg); err != nil {
+	md, err := toml.Decode(string(data), &cfg)
+	if err != nil {
 		return Resolved{}, fmt.Errorf("parse %s: %w", sourcePath, err)
+	}
+	if undecoded := md.Undecoded(); len(undecoded) > 0 {
+		return Resolved{}, fmt.Errorf("parse %s: unknown config key(s): %v", sourcePath, undecoded)
 	}
 
 	mode := strings.ToLower(strings.TrimSpace(cfg.Mode))
@@ -259,9 +264,14 @@ func mergeTargets(base []paths.Target, overrides []TargetConfig) ([]paths.Target
 			}
 			t.MaxBytes = b
 		}
-		if len(tc.PruneCmd) > 0 {
-			t.PruneCmd = slices.Clone(tc.PruneCmd)
-			t.IsDirOnly = true
+		if tc.PruneCmd != nil {
+			if len(tc.PruneCmd) == 0 {
+				t.PruneCmd = nil
+				t.IsDirOnly = false
+			} else {
+				t.PruneCmd = slices.Clone(tc.PruneCmd)
+				t.IsDirOnly = true
+			}
 		}
 		if tc.Note != "" {
 			t.Note = tc.Note
@@ -289,9 +299,6 @@ func mergeChecks(base []CheckConfig, overrides []CheckConfig) ([]CheckConfig, er
 		if name == "" {
 			return nil, errors.New("check missing required field \"name\"")
 		}
-		if cc.Enabled == nil {
-			cc.Enabled = new(true)
-		}
 		if cc.Type != "" {
 			switch cc.Type {
 			case "journald", "docker", "env", "command":
@@ -305,7 +312,10 @@ func mergeChecks(base []CheckConfig, overrides []CheckConfig) ([]CheckConfig, er
 			if cc.Type != "" {
 				merged.Type = cc.Type
 			}
-			merged.Enabled = cc.Enabled
+			// Preserve existing Enabled state when omitted in a partial override.
+			if cc.Enabled != nil {
+				merged.Enabled = cc.Enabled
+			}
 			if cc.Var != "" {
 				merged.Var = cc.Var
 			}
@@ -325,6 +335,10 @@ func mergeChecks(base []CheckConfig, overrides []CheckConfig) ([]CheckConfig, er
 		} else {
 			if cc.Type == "" {
 				return nil, fmt.Errorf("check %q missing required field \"type\"", name)
+			}
+			cc.Name = name
+			if cc.Enabled == nil {
+				cc.Enabled = new(true)
 			}
 			out = append(out, cc)
 		}
@@ -347,20 +361,50 @@ func expandPath(p string) string {
 	return p
 }
 
-// ParseDuration accepts standard Go durations (e.g. "720h") plus day suffix (e.g. "30d").
+var byteSuffixes = []struct {
+	suffix string
+	mult   int64
+}{
+	{"TIB", 1 << 40},
+	{"GIB", 1 << 30},
+	{"MIB", 1 << 20},
+	{"KIB", 1 << 10},
+	{"TB", 1_000_000_000_000},
+	{"GB", 1_000_000_000},
+	{"MB", 1_000_000},
+	{"KB", 1_000},
+	{"T", 1 << 40},
+	{"G", 1 << 30},
+	{"M", 1 << 20},
+	{"K", 1 << 10},
+	{"B", 1},
+}
+
+// ParseDuration accepts standard non-negative Go durations (e.g. "720h") plus day suffix (e.g. "30d").
 func ParseDuration(s string) (time.Duration, error) {
 	s = strings.TrimSpace(s)
 	if numStr, ok := strings.CutSuffix(s, "d"); ok {
 		days, err := strconv.ParseFloat(strings.TrimSpace(numStr), 64)
-		if err != nil || days < 0 {
+		if err != nil || math.IsNaN(days) || math.IsInf(days, 0) || days < 0 {
 			return 0, fmt.Errorf("invalid day duration %q", s)
 		}
-		return time.Duration(days * float64(24*time.Hour)), nil
+		ns := days * float64(24*time.Hour)
+		if math.IsNaN(ns) || math.IsInf(ns, 0) || ns >= float64(math.MaxInt64) {
+			return 0, fmt.Errorf("duration overflows int64: %q", s)
+		}
+		return time.Duration(ns), nil
 	}
-	return time.ParseDuration(s)
+	d, err := time.ParseDuration(s)
+	if err != nil {
+		return 0, err
+	}
+	if d < 0 {
+		return 0, fmt.Errorf("negative duration not allowed: %q", s)
+	}
+	return d, nil
 }
 
-// ParseBytes accepts integers with optional B, K/KB/KiB, M/MB/MiB, G/GB/GiB, T/TB/TiB suffixes.
+// ParseBytes accepts non-negative numbers with optional B, K/KB/KiB, M/MB/MiB, G/GB/GiB, T/TB/TiB suffixes.
 func ParseBytes(s string) (int64, error) {
 	raw := strings.TrimSpace(s)
 	if raw == "" {
@@ -370,25 +414,7 @@ func ParseBytes(s string) (int64, error) {
 	unit := int64(1)
 	numPart := upper
 
-	suffixes := []struct {
-		suffix string
-		mult   int64
-	}{
-		{"TIB", 1 << 40},
-		{"GIB", 1 << 30},
-		{"MIB", 1 << 20},
-		{"KIB", 1 << 10},
-		{"TB", 1_000_000_000_000},
-		{"GB", 1_000_000_000},
-		{"MB", 1_000_000},
-		{"KB", 1_000},
-		{"T", 1 << 40},
-		{"G", 1 << 30},
-		{"M", 1 << 20},
-		{"K", 1 << 10},
-		{"B", 1},
-	}
-	for _, entry := range suffixes {
+	for _, entry := range byteSuffixes {
 		if trimmed, ok := strings.CutSuffix(upper, entry.suffix); ok {
 			numPart = strings.TrimSpace(trimmed)
 			unit = entry.mult
@@ -397,10 +423,14 @@ func ParseBytes(s string) (int64, error) {
 	}
 
 	val, err := strconv.ParseFloat(numPart, 64)
-	if err != nil || val < 0 {
+	if err != nil || math.IsNaN(val) || math.IsInf(val, 0) || val < 0 {
 		return 0, fmt.Errorf("invalid byte size %q", s)
 	}
-	return int64(val * float64(unit)), nil
+	total := val * float64(unit)
+	if math.IsNaN(total) || math.IsInf(total, 0) || total >= float64(math.MaxInt64) {
+		return 0, fmt.Errorf("byte size overflows int64: %q", s)
+	}
+	return int64(total), nil
 }
 
 // DefaultTOML returns an annotated starter config.toml template.

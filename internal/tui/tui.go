@@ -15,11 +15,10 @@ import (
 )
 
 type cacheRow struct {
-	target   paths.Target
-	bytes    int64
-	exists   bool
-	scanErr  string
-	selected bool
+	target  paths.Target
+	bytes   int64
+	exists  bool
+	scanErr string
 }
 
 type refreshMsg struct {
@@ -196,9 +195,18 @@ func runTargetAction(t paths.Target, dryRun bool) string {
 func collectSnapshot(targets []paths.Target, checks []doctor.CheckSpec, statusLine string) refreshMsg {
 	var rows []cacheRow
 	var total int64
+	findings := doctor.RunChecks(checks)
+	dirs := make([]string, len(targets))
+	for i, t := range targets {
+		dirs[i] = t.Dir
+	}
+	scans, errs := cache.ScanTotalsMany(dirs)
 
-	for _, t := range targets {
-		scan, err := cache.Scan(t.Dir)
+	for i, t := range targets {
+		scan, err := scans[i], errs[i]
+		if f, ok := doctor.CheckTarget(t, scan, err); ok {
+			findings = append(findings, f)
+		}
 		if err != nil {
 			rows = append(rows, cacheRow{target: t, exists: true, scanErr: err.Error()})
 			continue
@@ -214,7 +222,6 @@ func collectSnapshot(targets []paths.Target, checks []doctor.CheckSpec, statusLi
 		})
 	}
 
-	findings := doctor.RunWithChecks(targets, checks)
 	var warnings int
 	for _, f := range findings {
 		if f.Status == doctor.StatusWarn {
