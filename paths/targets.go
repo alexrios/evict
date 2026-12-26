@@ -51,23 +51,33 @@ func DefaultTargets() []Target {
 	}
 
 	if env := os.Getenv("GOMODCACHE"); env != "" {
-		add(Target{Name: "go-mod", Dir: env, MaxAge: 60 * day, MaxBytes: 10 * GiB, Note: "safe to re-download"})
+		add(Target{Name: "go-mod", Dir: env, MaxAge: 60 * day, MaxBytes: 10 * GiB, PruneCmd: []string{"go", "clean", "-modcache"}, IsDirOnly: true, Note: "safe to re-download"})
 	} else if home != "" {
 		goPath := os.Getenv("GOPATH")
 		if goPath == "" {
 			goPath = filepath.Join(home, "go")
 		}
-		add(Target{Name: "go-mod", Dir: filepath.Join(goPath, "pkg", "mod"), MaxAge: 60 * day, MaxBytes: 10 * GiB, Note: "safe to re-download"})
+		add(Target{Name: "go-mod", Dir: filepath.Join(goPath, "pkg", "mod"), MaxAge: 60 * day, MaxBytes: 10 * GiB, PruneCmd: []string{"go", "clean", "-modcache"}, IsDirOnly: true, Note: "safe to re-download"})
+	}
+
+	if env := os.Getenv("ZIG_GLOBAL_CACHE_DIR"); env != "" {
+		add(Target{Name: "zig", Dir: env, MaxAge: 30 * day, MaxBytes: 5 * GiB})
+	} else if dir := xdgCacheDir(home, cacheRoot, "zig"); dir != "" {
+		add(Target{Name: "zig", Dir: dir, MaxAge: 30 * day, MaxBytes: 5 * GiB})
+	}
+
+	if env := os.Getenv("UV_CACHE_DIR"); env != "" {
+		add(Target{Name: "uv", Dir: env, MaxAge: 30 * day, MaxBytes: 10 * GiB, PruneCmd: []string{"uv", "cache", "prune"}, IsDirOnly: true})
+	} else if dir := xdgCacheDir(home, cacheRoot, "uv"); dir != "" {
+		add(Target{Name: "uv", Dir: dir, MaxAge: 30 * day, MaxBytes: 10 * GiB, PruneCmd: []string{"uv", "cache", "prune"}, IsDirOnly: true})
 	}
 
 	if cacheRoot != "" {
-		add(Target{Name: "zig", Dir: filepath.Join(cacheRoot, "zig"), MaxAge: 30 * day, MaxBytes: 5 * GiB})
-		add(Target{Name: "uv", Dir: filepath.Join(cacheRoot, "uv"), MaxAge: 30 * day, MaxBytes: 10 * GiB, PruneCmd: []string{"uv", "cache", "prune"}, IsDirOnly: true})
 		add(Target{Name: "mise", Dir: filepath.Join(cacheRoot, "mise"), MaxAge: 30 * day, MaxBytes: 4 * GiB})
 	}
 
 	if home != "" {
-		pnpmStore := pnpmStoreDir(home, cacheRoot)
+		pnpmStore := pnpmStoreDir(home)
 		add(Target{Name: "pnpm", Dir: pnpmStore, MaxAge: 30 * day, MaxBytes: 5 * GiB, PruneCmd: []string{"pnpm", "store", "prune"}, IsDirOnly: true})
 		add(Target{Name: "npm", Dir: filepath.Join(home, ".npm"), MaxAge: 30 * day, MaxBytes: 3 * GiB})
 	}
@@ -75,7 +85,22 @@ func DefaultTargets() []Target {
 	return targets
 }
 
-func pnpmStoreDir(home, cacheRoot string) string {
+// xdgCacheDir resolves tools (like uv and zig) that follow XDG_CACHE_HOME / ~/.cache
+// on both Linux and macOS rather than ~/Library/Caches.
+func xdgCacheDir(home, cacheRoot, name string) string {
+	if xdg := os.Getenv("XDG_CACHE_HOME"); xdg != "" {
+		return filepath.Join(xdg, name)
+	}
+	if home != "" {
+		return filepath.Join(home, ".cache", name)
+	}
+	if cacheRoot != "" {
+		return filepath.Join(cacheRoot, name)
+	}
+	return ""
+}
+
+func pnpmStoreDir(home string) string {
 	switch runtime.GOOS {
 	case "darwin":
 		return filepath.Join(home, "Library", "pnpm", "store")
@@ -87,9 +112,6 @@ func pnpmStoreDir(home, cacheRoot string) string {
 		if _, err := os.Stat(legacy); err == nil {
 			return legacy
 		}
-		if cacheRoot != "" {
-			return filepath.Join(home, ".local", "share", "pnpm", "store")
-		}
-		return legacy
+		return filepath.Join(home, ".local", "share", "pnpm", "store")
 	}
 }

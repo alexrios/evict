@@ -8,12 +8,17 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/alexrios/evict/cache"
 	"github.com/alexrios/evict/config"
 	"github.com/alexrios/evict/doctor"
+	"github.com/alexrios/evict/index"
 	"github.com/alexrios/evict/internal/tui"
 	"github.com/alexrios/evict/paths"
 )
@@ -37,6 +42,8 @@ func main() {
 		os.Exit(cmdTUI(os.Args[2:]))
 	case "init":
 		os.Exit(cmdInit(os.Args[2:]))
+	case "daemon":
+		os.Exit(cmdDaemon(os.Args[2:]))
 	case "version", "-v", "--version":
 		fmt.Printf("evict %s\n", version)
 	case "help", "-h", "--help":
@@ -52,12 +59,13 @@ func usage() {
 	fmt.Println(`evict — cross-platform developer cache trimmer and policy checker
 
 Usage:
-  evict status [--json] [--config path]  Show current size and cap of managed caches
-  evict run [--json] [flags]             Evict stale files by age and LRU size cap
-  evict doctor [--json] [--fix] [--config path]  Audit policies and optionally apply fixes
-  evict tui [--config path]              Launch the interactive Limoni terminal UI
-  evict init [--force]                   Write a starter TOML config file
-  evict version                          Print version and exit
+  evict status [--json] [--fresh] [--cached] [--config path]  Show current size and cap of managed caches
+  evict run [--json] [flags]                                  Evict stale files by age and LRU size cap
+  evict doctor [--json] [--fresh] [--cached] [--fix] [--config path]  Audit policies and optionally apply fixes
+  evict tui [--config path]                                   Launch the interactive Limoni terminal UI
+  evict daemon [run|status|stop] [--config path]              Run or query the live Linux cache-index daemon
+  evict init [--force]                                        Write a starter TOML config file
+  evict version                                               Print version and exit
 
 Flags for "run":
   --dry-run                              Report what would be removed without deleting
@@ -113,9 +121,39 @@ type statusReportJSON struct {
 	Total      string           `json:"total"`
 }
 
+func scanOrLookup(targets []paths.Target, fresh, cached bool) ([]cache.ScanResult, []error) {
+	sockPath := index.DefaultSocketPath()
+	idxPath := index.DefaultIndexPath()
+	if !fresh {
+		if scans, errs, ok := index.Lookup(sockPath, targets); ok {
+			return scans, errs
+		}
+		if cached {
+			if scans, errs, ok := index.LookupFile(idxPath, targets); ok {
+				return scans, errs
+			}
+		}
+	}
+	dirs := make([]string, len(targets))
+	for i, t := range targets {
+		dirs[i] = t.Dir
+	}
+	scans, errs := cache.ScanTotalsMany(dirs)
+	s, err := index.Load(idxPath)
+	if err != nil {
+		// Self-heal corrupt index.json instead of leaving it broken forever.
+		s = index.NewStore()
+	}
+	s = s.UpdateFromScans(targets, scans, errs, "scan", time.Now().UTC())
+	_ = index.Save(idxPath, s)
+	return scans, errs
+}
+
 func cmdStatus(args []string) int {
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
 	asJSON := fs.Bool("json", false, "emit structured JSON to stdout")
+	fresh := fs.Bool("fresh", false, "bypass daemon/index and force a live scan")
+	cached := fs.Bool("cached", false, "allow static index.json snapshot when daemon is not running")
 	cfgPath := fs.String("config", "", "path to TOML config file")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -128,8 +166,9 @@ func cmdStatus(args []string) int {
 	}
 
 	report := statusReportJSON{Targets: []statusItemJSON{}}
-	for _, t := range resolved.Targets {
-		scan, err := cache.Scan(t.Dir)
+	scans, errs := scanOrLookup(resolved.Targets, *fresh, *cached)
+	for i, t := range resolved.Targets {
+		scan, err := scans[i], errs[i]
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "warn: %s: %v\n", t.Name, err)
 			continue
@@ -197,6 +236,10 @@ func cmdRun(args []string) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
+	if *maxAgeOverride < 0 {
+		fmt.Fprintf(os.Stderr, "evict: negative --max-age not allowed: %v\n", *maxAgeOverride)
+		return 2
+	}
 
 	resolved, _, err := loadResolved(*cfgPath)
 	if err != nil {
@@ -215,12 +258,36 @@ func cmdRun(args []string) int {
 			if len(t.PruneCmd) == 0 {
 				continue
 			}
+			// Full-wipe commands like `go clean -modcache` must only run when over MaxBytes.
+			if isDestructivePruneCmd(t.PruneCmd) {
+				scan, serr := cache.ScanTotals(t.Dir)
+				if serr != nil {
+					item := runItemJSON{
+						Name:  t.Name,
+						Path:  t.Dir,
+						Mode:  "native",
+						Error: serr.Error(),
+					}
+					exitCode = 1
+					if !*asJSON {
+						fmt.Fprintf(os.Stderr, "[WARN] %-10s %v\n", t.Name, serr)
+					}
+					report.Results = append(report.Results, item)
+					continue
+				}
+				if !scan.Exists || t.MaxBytes <= 0 || scan.TotalBytes <= t.MaxBytes {
+					continue
+				}
+			}
 			item := runNativePrune(t, *dryRun, *asJSON)
 			if item.Error != "" {
 				exitCode = 1
 			}
 			if item.Command != "" {
 				report.Results = append(report.Results, item)
+				if !*dryRun {
+					_ = index.DeleteTarget(index.DefaultIndexPath(), t.Dir)
+				}
 			}
 			continue
 		}
@@ -247,9 +314,22 @@ func cmdRun(args []string) int {
 			if !*asJSON {
 				fmt.Fprintf(os.Stderr, "[WARN] %-10s %v\n", t.Name, err)
 			}
+			if !*dryRun {
+				_ = index.DeleteTarget(index.DefaultIndexPath(), t.Dir)
+			}
+			report.TotalReclaimedBytes += out.ReclaimedBytes
+			report.Results = append(report.Results, item)
+			continue
 		}
 		if !out.Exists {
 			continue
+		}
+		if !*dryRun {
+			_ = index.UpdateTarget(index.DefaultIndexPath(), t.Dir, cache.ScanResult{
+				Dir:        t.Dir,
+				Exists:     true,
+				TotalBytes: out.AfterBytes,
+			}, time.Now().UTC())
 		}
 		report.TotalReclaimedBytes += out.ReclaimedBytes
 		report.Results = append(report.Results, item)
@@ -284,6 +364,10 @@ func cmdRun(args []string) int {
 	}
 	fmt.Printf("\n%s %s across file-evicted caches.\n", verb, report.TotalReclaimed)
 	return exitCode
+}
+
+func isDestructivePruneCmd(cmd []string) bool {
+	return slices.Equal(cmd, []string{"go", "clean", "-modcache"})
 }
 
 func runNativePrune(t paths.Target, dryRun, asJSON bool) runItemJSON {
@@ -354,6 +438,8 @@ type doctorFixReportJSON struct {
 func cmdDoctor(args []string) int {
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	asJSON := fs.Bool("json", false, "emit structured JSON to stdout")
+	fresh := fs.Bool("fresh", false, "bypass daemon/index and force a live scan")
+	cached := fs.Bool("cached", false, "allow static index.json snapshot when daemon is not running")
 	fix := fs.Bool("fix", false, "run suggested fix commands for warnings")
 	cfgPath := fs.String("config", "", "path to TOML config file")
 	if err := fs.Parse(args); err != nil {
@@ -366,9 +452,15 @@ func cmdDoctor(args []string) int {
 		return 1
 	}
 
-	findings := doctor.RunWithChecks(resolved.Targets, checks)
+	findings := doctor.RunChecks(checks)
+	scans, errs := scanOrLookup(resolved.Targets, *fresh || *fix, *cached && !*fix)
+	for i, t := range resolved.Targets {
+		if f, ok := doctor.CheckTarget(t, scans[i], errs[i]); ok {
+			findings = append(findings, f)
+		}
+	}
 	if *fix {
-		return runDoctorFixes(findings, *asJSON)
+		return runDoctorFixes(findings, resolved.Targets, *cfgPath, *asJSON)
 	}
 
 	report := doctorReportJSON{Findings: make([]doctorFindingJSON, 0, len(findings))}
@@ -418,15 +510,31 @@ func cmdDoctor(args []string) int {
 	return 0
 }
 
-func runDoctorFixes(findings []doctor.Finding, asJSON bool) int {
+func runDoctorFixes(findings []doctor.Finding, targets []paths.Target, cfgPath string, asJSON bool) int {
 	c := newColorizer(os.Stdout)
 	report := doctorFixReportJSON{Fixes: []doctorFixResultJSON{}}
+	seenCmds := make(map[string]bool)
+	targetDirs := make(map[string]string, len(targets))
+	for _, t := range targets {
+		targetDirs["cache:"+t.Name] = t.Dir
+	}
 
 	for _, f := range findings {
 		if f.Status != doctor.StatusWarn || len(f.FixCmd) == 0 {
 			continue
 		}
-		cmdLine := strings.Join(f.FixCmd, " ")
+		args := f.FixCmd[1:]
+		bin := f.FixCmd[0]
+		if bin == "evict" && cfgPath != "" {
+			args = append(append([]string(nil), args...), "--config", cfgPath)
+		}
+		cmdKey := strings.Join(append([]string{bin}, args...), "\x00")
+		if seenCmds[cmdKey] {
+			continue
+		}
+		seenCmds[cmdKey] = true
+
+		cmdLine := strings.Join(append([]string{bin}, args...), " ")
 		report.Executed++
 
 		res := doctorFixResultJSON{
@@ -435,14 +543,14 @@ func runDoctorFixes(findings []doctor.Finding, asJSON bool) int {
 			OK:      true,
 		}
 
-		bin := f.FixCmd[0]
-		if bin == "evict" {
+		isSelf := bin == "evict"
+		if isSelf {
 			if exe, err := os.Executable(); err == nil {
 				bin = exe
 			}
 		}
 
-		cmd := exec.Command(bin, f.FixCmd[1:]...)
+		cmd := exec.Command(bin, args...)
 		if asJSON {
 			cmd.Stdout = os.Stderr
 			cmd.Stderr = os.Stderr
@@ -460,6 +568,11 @@ func runDoctorFixes(findings []doctor.Finding, asJSON bool) int {
 			}
 		} else if !asJSON {
 			fmt.Printf("%s %-14s %s\n", c.green("[OK  ]"), f.Name, cmdLine)
+		}
+		if !isSelf {
+			if dir, ok := targetDirs[f.Name]; ok {
+				_ = index.DeleteTarget(index.DefaultIndexPath(), dir)
+			}
 		}
 		report.Fixes = append(report.Fixes, res)
 	}
@@ -503,6 +616,71 @@ func cmdTUI(args []string) int {
 		return 1
 	}
 	return 0
+}
+
+func cmdDaemon(args []string) int {
+	sub := "run"
+	explicitSub := false
+	rest := args
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		sub = args[0]
+		explicitSub = true
+		rest = args[1:]
+	}
+
+	fs := flag.NewFlagSet("daemon", flag.ContinueOnError)
+	cfgPath := fs.String("config", "", "path to TOML config file")
+	if err := fs.Parse(rest); err != nil {
+		return 2
+	}
+	if !explicitSub && fs.NArg() == 1 {
+		sub = fs.Arg(0)
+	} else if fs.NArg() > 0 {
+		fmt.Fprintf(os.Stderr, "evict daemon: unexpected argument(s): %s\n", strings.Join(fs.Args(), " "))
+		return 2
+	}
+
+	sockPath := index.DefaultSocketPath()
+	idxPath := index.DefaultIndexPath()
+
+	switch sub {
+	case "status":
+		st, err := index.QueryDaemonStats(sockPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "evict daemon: not running (%v)\n", err)
+			return 1
+		}
+		fmt.Printf("running pid=%d watchedDirs=%d targets=%d rescans=%d degraded=%v lastUpdated=%s\nsocket: %s\nindex:  %s\n",
+			st.PID, st.WatchedDirs, st.Targets, st.Rescans, st.Degraded, st.LastUpdated.Format(time.RFC3339), st.SocketPath, st.IndexPath)
+		if st.Degraded {
+			fmt.Fprintf(os.Stderr, "warning: daemon degraded: %s\n", st.LastError)
+			return 1
+		}
+		return 0
+	case "stop":
+		if err := index.StopDaemon(sockPath); err != nil {
+			fmt.Fprintf(os.Stderr, "evict daemon: stop failed: %v\n", err)
+			return 1
+		}
+		fmt.Println("Stopped evict daemon.")
+		return 0
+	case "run":
+		resolved, _, err := loadResolved(*cfgPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "evict: %v\n", err)
+			return 1
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		if err := index.RunDaemon(ctx, resolved.Targets, sockPath, idxPath); err != nil {
+			fmt.Fprintf(os.Stderr, "evict daemon: %v\n", err)
+			return 1
+		}
+		return 0
+	default:
+		fmt.Fprintf(os.Stderr, "evict daemon: unknown subcommand %q (expected run, status, or stop)\n", sub)
+		return 2
+	}
 }
 
 func cmdInit(args []string) int {

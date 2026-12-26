@@ -26,7 +26,7 @@ func InspectDockerConfig(daemonJSONPath string) Finding {
 				Name:       "docker",
 				Status:     StatusWarn,
 				Message:    fmt.Sprintf("%s not found (no BuildKit GC policy configured)", daemonJSONPath),
-				Suggestion: `configure {"builder":{"gc":{"enabled":true,"defaultKeepStorage":"20GB"}}} in /etc/docker/daemon.json`,
+				Suggestion: fmt.Sprintf(`configure {"builder":{"gc":{"enabled":true,"defaultKeepStorage":"20GB"}}} in %s`, daemonJSONPath),
 			}
 		}
 		return Finding{
@@ -58,7 +58,15 @@ func InspectDockerConfig(daemonJSONPath string) Finding {
 			Name:       "docker",
 			Status:     StatusWarn,
 			Message:    fmt.Sprintf("no complete BuildKit GC policy in %s (missing: %s)", daemonJSONPath, strings.Join(missing, ", ")),
-			Suggestion: `add "builder": {"gc": {"enabled": true, "defaultKeepStorage": "20GB"}} to /etc/docker/daemon.json and reload docker`,
+			Suggestion: fmt.Sprintf(`add "builder": {"gc": {"enabled": true, "defaultKeepStorage": "20GB"}} to %s and reload docker`, daemonJSONPath),
+		}
+	}
+	if !isPositiveSize(keep) {
+		return Finding{
+			Name:       "docker",
+			Status:     StatusWarn,
+			Message:    fmt.Sprintf("invalid builder.gc.defaultKeepStorage %q in %s", keep, daemonJSONPath),
+			Suggestion: fmt.Sprintf(`set "defaultKeepStorage" to a positive size such as "20GB" in %s and reload docker`, daemonJSONPath),
 		}
 	}
 
